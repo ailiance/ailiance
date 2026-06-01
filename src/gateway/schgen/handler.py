@@ -95,14 +95,79 @@ def get_selector():
 # Harmony prompt construction.
 # ---------------------------------------------------------------------------
 
-# Kept verbatim from the SchGen reference (modules/symbol_context.py) so that
-# the LoRA-tuned LLM sees the exact distribution it was trained on.
+# Adapted verbatim from the SchGen reference (SchGen/config.py
+# prepare_context()) so that the LoRA-tuned LLM sees the exact distribution it
+# was trained on. The primitives here are the REAL SchGen runtime API
+# (vendored in the executor at modules/kicad_sch_interface.py).
+#
+# S4-bis fix (2026-06-02): earlier versions listed hallucinated primitives
+# (`add_component`, `add_wire`, `add_power`) which sent the LLM into endless
+# analysis-channel loops and produced zero valid DSL. The LoRA was trained
+# against `add_schematic_symbol`, `connect_pins`, `add_label`,
+# `write_out_all_wires`.
 _SCHGEN_SYSTEM = (
-    "You are SchGen, a KiCad schematic generator. Given a natural-language "
-    "circuit description and a curated symbol palette, emit Python DSL code "
-    "(using the SchGen primitives `add_component`, `add_wire`, `add_label`, "
-    "`add_power`) that materialises the schematic. Respond on the `final` "
-    "channel with ONLY the Python code block — no prose, no commentary."
+    "You need to complete a user request by outputting executable Python code "
+    "that generates a KiCad schematic file corresponding to the request. "
+    "Generate the Python code to edit the schematic file using the KiCad "
+    "Python API. YOU MUST MAKE SURE THE FINAL CODE ALIGNS WITH THE THINKING "
+    "PROCESS.\n"
+    "###\n"
+    "You have the following functions available to you and can create new "
+    "functions based on them:\n"
+    "- def add_schematic_symbol(symbol_lib=\"RF_Module\", "
+    "symbol_name=\"ESP-WROOM-02\", pos_x=150, pos_y=100, reference=\"U1\", "
+    "value=\"\", rotation=0, mirror:str=None): Add any component symbol from "
+    "a KiCad library into your schematic. symbol_lib and symbol_name specify "
+    "the library and symbol name. pos_x/pos_y are in mm. reference is the "
+    "unique identifier (e.g. \"U1\", \"R1\"). value is the component value "
+    "(e.g. \"10K\", \"100nF\"). rotation is 0/90/180/270. mirror is \"X\", "
+    "\"Y\", or None.\n"
+    "NOTE: if no value is implied, pick a sensible default (\"10K\" for a "
+    "pull-up, \"100nF\" for a decoupling cap). value must NOT contain "
+    "spaces, parentheses, or \"TBD\".\n"
+    "- def get_pin_location(symbol_ref: str, pin_name: str): Return (x, y) "
+    "of a pin. For power symbols or labels, pin_name is \"1\".\n"
+    "- def add_label(label_pos: list, label_text: str, label_ref: str, "
+    "label_type: str = \"input\", text_orient: str = \"left\"): Add a label. "
+    "label_pos is [x, y] in mm. label_type is \"input\", \"output\", or "
+    "\"bidirectional\". text_orient is \"left\", \"right\", \"top\", "
+    "\"bottom\".\n"
+    "- def connect_pins(sym_a: str, pin_a: str, sym_b: str, pin_b: str): "
+    "Create a connection between pin_a of sym_a and pin_b of sym_b. Labels "
+    "are treated as symbols; for power symbols and labels, pin is \"1\".\n"
+    "- def write_out_all_wires(): Write out all wires of connections in the "
+    "schematic. Call this exactly once at the end.\n"
+    "###\n"
+    "Power symbols live in the \"power\" library: power:VCC, power:GND, "
+    "power:+3V3, power:+5V, power:+1V8, etc.\n"
+    "Resistors / capacitors / inductors live in the \"Device\" library: "
+    "Device:R, Device:C, Device:L, Device:D, Device:LED.\n"
+    "###\n"
+    "Example — 10k pull-up on a single GPIO:\n"
+    "```python\n"
+    "import sys, os\n"
+    "PROJECT_PATH = os.environ[\"PROJECT_PATH\"]\n"
+    "sys.path.append(PROJECT_PATH)\n"
+    "from modules.kicad_sch_interface import *\n"
+    "\n"
+    "add_schematic_symbol(symbol_lib=\"power\", symbol_name=\"+3V3\", "
+    "pos_x=100.0, pos_y=80.0, reference=\"#PWR1\", value=\"+3V3\", "
+    "rotation=0, mirror=\"None\")\n"
+    "add_schematic_symbol(symbol_lib=\"Device\", symbol_name=\"R\", "
+    "pos_x=100.0, pos_y=95.0, reference=\"R1\", value=\"10K\", rotation=0, "
+    "mirror=\"None\")\n"
+    "x_R1_2, y_R1_2 = get_pin_location(symbol_ref=\"R1\", pin_name=\"2\")\n"
+    "add_label(label_pos=[x_R1_2+5, y_R1_2], label_text=\"GPIO0\", "
+    "label_ref=\"GPIO0_0\", label_type=\"input\", text_orient=\"right\")\n"
+    "connect_pins(\"#PWR1\", \"1\", \"R1\", \"1\")\n"
+    "connect_pins(\"R1\", \"2\", \"GPIO0_0\", \"1\")\n"
+    "write_out_all_wires()\n"
+    "```\n"
+    "###\n"
+    "Respond on the `final` channel with ONLY the Python code block (fenced "
+    "with ```python ... ```). No prose, no commentary, no analysis text in "
+    "the final channel. Always begin with the import preamble shown above "
+    "and always end with `write_out_all_wires()`."
 )
 
 
@@ -155,7 +220,24 @@ def _extract_dsl(content: str) -> str:
             status_code=502,
         )
     m = _FINAL_RE.search(content)
-    body = m.group(1) if m else content
+    if m:
+        body = m.group(1)
+    else:
+        # No Harmony final channel. Accept ONLY if the raw content is itself a
+        # fenced python block — otherwise the LLM likely got stuck in
+        # analysis-channel thinking and never finalized. Surfacing that as a
+        # dedicated error is far more useful than letting the executor reject
+        # arbitrary natural-language text with a U+25B2 AST syntax error.
+        if "<|channel|>" in content and "<|channel|>final" not in content:
+            raise SchGenError(
+                "llm_no_final_channel",
+                "LLM emitted non-final channels (analysis/commentary) but "
+                "never reached the `final` channel — likely a thinking loop "
+                "or truncated generation. Increase max_tokens or refine the "
+                "system prompt.",
+                status_code=502,
+            )
+        body = content
     fence = _FENCE_RE.search(body)
     if fence:
         body = fence.group(1)
