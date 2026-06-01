@@ -1,0 +1,255 @@
+"""Tests for the SchGen orchestration handler (Sprint S4).
+
+Covers the in-process orchestration path: BM25 selection (real selector
+over a tiny stub library) + LLM mock + executor mock, asserting that
+the gateway returns an OpenAI-compat envelope with the .kicad_sch
+payload, that traces are populated, and that upstream errors map to
+the right HTTP status.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from src.gateway import schgen as schgen_mod
+from src.gateway.schgen import (
+    SCHGEN_ALIAS,
+    SchGenError,
+    handle_schgen_orchestration,
+)
+from src.gateway.schgen.handler import _build_messages, _extract_dsl
+
+
+# ---------------------------------------------------------------------------
+# Tiny in-memory stub library so the selector load is sub-millisecond
+# in CI and tests are hermetic.
+# ---------------------------------------------------------------------------
+
+_STUB_LIB = {
+    "Device": [
+        {"name": "R", "description": "Resistor", "keywords": "R resistor"},
+        {"name": "C", "description": "Capacitor", "keywords": "C cap"},
+        {"name": "L", "description": "Inductor", "keywords": "L coil"},
+        {"name": "D", "description": "Diode", "keywords": "D diode"},
+        {"name": "LED", "description": "Light-emitting diode", "keywords": "LED"},
+    ],
+    "power": [
+        {"name": "GND", "description": "Ground", "keywords": "GND ground"},
+        {"name": "+3V3", "description": "+3.3V rail", "keywords": "3v3"},
+        {"name": "+5V", "description": "+5V rail", "keywords": "5v"},
+        {"name": "VCC", "description": "VCC rail", "keywords": "vcc"},
+        {"name": "VDD", "description": "VDD rail", "keywords": "vdd"},
+        {"name": "VAA", "description": "VAA rail", "keywords": "vaa"},
+        {"name": "PWR_FLAG", "description": "Power flag", "keywords": "flag"},
+    ],
+    "Connector_Generic": [
+        {"name": f"Conn_01x0{i}", "description": f"Header 1x{i}", "keywords": "header"}
+        for i in (1, 2, 3, 4, 5, 6, 8)
+    ] + [
+        {"name": "Conn_02x05_Odd_Even", "description": "2x5 header", "keywords": "header"}
+    ],
+    "Switch": [
+        {"name": "SW_SPST", "description": "SPST switch", "keywords": "switch"},
+        {"name": "SW_Push", "description": "Push button", "keywords": "switch button"},
+    ],
+    "MCU_ST_STM32F4": [
+        {"name": "STM32F407VG", "description": "STM32F4 Cortex-M4", "keywords": "stm32 mcu"},
+    ],
+}
+
+
+@pytest.fixture(autouse=True)
+def reset_selector_singleton(tmp_path, monkeypatch):
+    """Point the selector at a stub lib and reset the process-wide singleton."""
+    stub_path = tmp_path / "organized_lib.json"
+    stub_path.write_text(json.dumps(_STUB_LIB), encoding="utf-8")
+    monkeypatch.setattr(schgen_mod.handler, "SCHGEN_LIB_PATH", stub_path)
+    monkeypatch.setattr(schgen_mod.handler, "SCHGEN_TRACE_PATH", tmp_path / "trace.jsonl")
+    schgen_mod.handler._selector = None
+    yield
+    schgen_mod.handler._selector = None
+
+
+# ---------------------------------------------------------------------------
+# Unit tests on the small helpers.
+# ---------------------------------------------------------------------------
+
+
+def test_extract_dsl_strips_harmony_fences():
+    raw = "<|channel|>analysis<|message|>think...<|channel|>final<|message|>```python\nfrom modules import *\nadd_power(name='VCC')\n```<|end|>"
+    out = _extract_dsl(raw)
+    assert "add_power" in out
+    assert "```" not in out
+    assert "<|" not in out
+
+
+def test_extract_dsl_bare_code():
+    raw = "from modules import *\nadd_component('Device', 'R', 'R1')"
+    out = _extract_dsl(raw)
+    assert "add_component" in out
+
+
+def test_extract_dsl_empty_raises():
+    with pytest.raises(SchGenError) as exc:
+        _extract_dsl("")
+    assert exc.value.code == "llm_empty_response"
+
+
+def test_build_messages_contains_symbols():
+    sel = schgen_mod.get_selector()
+    hits = sel.select("10K pullup", top_k=10)
+    msgs = _build_messages("10K pullup between VCC and SDA", hits)
+    assert msgs[0]["role"] == "system"
+    assert msgs[1]["role"] == "user"
+    assert "VCC" in msgs[1]["content"]
+    assert "Device:R" in msgs[1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# Orchestration: mocked LLM + executor.
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    @property
+    def text(self) -> str:
+        if isinstance(self._payload, str):
+            return self._payload
+        return json.dumps(self._payload)
+
+    def json(self):
+        return self._payload
+
+
+class _FakeAsyncClient:
+    def __init__(self, llm_response=None, exec_response=None, llm_status=200, exec_status=200, llm_exc=None, exec_exc=None):
+        self._llm = llm_response or {
+            "choices": [{"message": {"content": "<|channel|>final<|message|>```python\nfrom modules import *\nadd_component('Device', 'R', 'R1')\n```<|end|>"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        }
+        self._exec = exec_response or {"kicad_sch_b64": base64.b64encode(b"(kicad_sch (version 20231120))").decode()}
+        self._llm_status = llm_status
+        self._exec_status = exec_status
+        self._llm_exc = llm_exc
+        self._exec_exc = exec_exc
+        self.calls: list[tuple[str, dict]] = []
+
+    async def post(self, url, json=None, timeout=None):  # noqa: A002
+        self.calls.append((url, json))
+        if "9362" in url:
+            if self._llm_exc:
+                raise self._llm_exc
+            return _FakeResponse(self._llm_status, self._llm)
+        if "9410" in url:
+            if self._exec_exc:
+                raise self._exec_exc
+            return _FakeResponse(self._exec_status, self._exec)
+        raise AssertionError(f"unexpected URL {url}")
+
+
+def _run(coro):
+    return asyncio.get_event_loop().run_until_complete(coro) if False else asyncio.run(coro)
+
+
+def test_orchestration_happy_path():
+    client = _FakeAsyncClient()
+    out = _run(handle_schgen_orchestration(
+        user_prompt="10K pullup R1 between VCC and SDA",
+        http_client=client,
+    ))
+    assert out["model"] == SCHGEN_ALIAS
+    assert out["object"] == "chat.completion"
+    assert out["choices"][0]["message"]["role"] == "assistant"
+    sch = base64.b64decode(out["choices"][0]["message"]["content"]).decode()
+    assert sch.startswith("(kicad_sch")
+    a = out["ailiance"]
+    assert a["alias"] == SCHGEN_ALIAS
+    assert a["base_model"] == "gpt-oss-20b-BF16"
+    assert a["lora"] == ["schgen-kicad"]
+    assert a["kicad_sch_bytes"] > 0
+    assert a["dsl_python"].startswith("from modules import *")
+    assert len(a["selected_symbols"]) > 0
+    t = a["trace"]
+    for k in ("schgen_select_ms", "schgen_llm_ms", "schgen_exec_ms", "schgen_total_ms"):
+        assert k in t and t[k] >= 0
+    # The mocked client got both calls in the right order.
+    assert "9362" in client.calls[0][0]
+    assert "9410" in client.calls[1][0]
+    assert client.calls[1][1]["dsl_python"].startswith("from modules import *")
+
+
+def test_orchestration_llm_5xx_maps_to_502():
+    client = _FakeAsyncClient(llm_status=500, llm_response="boom")
+    with pytest.raises(SchGenError) as exc:
+        _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
+    assert exc.value.status_code == 502
+    assert exc.value.code == "llm_upstream_error"
+
+
+def test_orchestration_llm_unreachable_maps_to_502():
+    client = _FakeAsyncClient(llm_exc=httpx.ConnectError("refused"))
+    with pytest.raises(SchGenError) as exc:
+        _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
+    assert exc.value.status_code == 502
+    assert exc.value.code == "llm_unreachable"
+
+
+def test_orchestration_exec_4xx_maps_to_422():
+    client = _FakeAsyncClient(exec_status=400, exec_response={"detail": "bad dsl"})
+    with pytest.raises(SchGenError) as exc:
+        _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
+    assert exc.value.status_code == 422
+    assert exc.value.code == "exec_bad_dsl"
+
+
+def test_orchestration_exec_unreachable_maps_to_503():
+    client = _FakeAsyncClient(exec_exc=httpx.ConnectError("refused"))
+    with pytest.raises(SchGenError) as exc:
+        _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
+    assert exc.value.status_code == 503
+    assert exc.value.code == "exec_unreachable"
+
+
+def test_orchestration_writes_trace_jsonl():
+    client = _FakeAsyncClient()
+    _run(handle_schgen_orchestration(user_prompt="capacitor 0.1uF", http_client=client))
+    trace_path = schgen_mod.handler.SCHGEN_TRACE_PATH
+    assert trace_path.exists()
+    line = trace_path.read_text().strip().splitlines()[-1]
+    event = json.loads(line)
+    assert event["schematic_name"].startswith("schgen_")
+    assert event["n_symbols"] > 0
+    assert event["code_len_chars"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Integration with the alias surface.
+# ---------------------------------------------------------------------------
+
+
+def test_schgen_alias_listed_in_public_aliases():
+    from src.gateway.server import ALL_PUBLIC_ALIASES, _SCHGEN_ALIASES
+
+    assert SCHGEN_ALIAS in _SCHGEN_ALIASES
+    assert SCHGEN_ALIAS in ALL_PUBLIC_ALIASES
+
+
+def test_schgen_alias_has_inventory_entry():
+    from src.gateway.alias_inventory import inventory_or_unknown
+
+    inv = inventory_or_unknown(SCHGEN_ALIAS)
+    assert inv.alias == SCHGEN_ALIAS
+    assert "schgen-kicad" in inv.lora
+    assert "gpt-oss" in inv.base_model.lower()

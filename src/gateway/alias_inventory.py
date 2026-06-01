@@ -100,6 +100,15 @@ _REGISTRY: dict[str, AliasInventory] = {
         lora=(),
         worker_host="classifier-dispatched",
     ),
+    # ----- SchGen orchestration (BM25 + gpt-oss-20b + executor) -----
+    # Composite pipeline, no single backing port — resolved at request
+    # time by ``src.gateway.schgen.handle_schgen_orchestration``.
+    "ailiance-schgen-kicad": AliasInventory(
+        alias="ailiance-schgen-kicad",
+        base_model="gpt-oss-20b-BF16",
+        lora=("schgen-kicad",),
+        worker_host="orchestrated(bm25+studio:9362+executor:9410)",
+    ),
     # ----- Mac Studio MLX workers -----
     "ailiance-mistral-medium": AliasInventory(
         alias="ailiance-mistral-medium",

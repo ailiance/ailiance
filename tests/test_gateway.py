@@ -87,8 +87,11 @@ def test_models_endpoint_filters_unhealthy_ports(monkeypatch):
     ids = [m["id"] for m in resp.json()["data"]]
 
     # Every non-ailiance alias must map to a healthy port.
+    # ``_SCHGEN_ALIASES`` are orchestrated (no single port) and excepted
+    # from the liveness filter — the schgen handler does its own upstream
+    # health checks.
     for mid in ids:
-        if mid == "ailiance":
+        if mid == "ailiance" or mid in gw._SCHGEN_ALIASES:
             continue
         assert gw.MODEL_FORCE_MAP.get(mid) in {9301}, (
             f"alias {mid!r} (port {gw.MODEL_FORCE_MAP.get(mid)}) "
