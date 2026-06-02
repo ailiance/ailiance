@@ -126,6 +126,42 @@ def test_fc_force_route_uses_primary_when_healthy(tmp_path: Path) -> None:
     assert captured["model"] != gw.FC_FALLBACK_MODEL            # no omlx rewrite
 
 
+def test_fc_force_route_fails_loud_when_all_fc_backends_down(tmp_path: Path) -> None:
+    """When BOTH FC backends (primary 8002 + omlx fallback) are down, a tools[]
+    request must fail loud with 503 — NOT silently re-gate to a non-FC worker
+    (Gemma), which would hallucinate <function=…> XML the client cannot
+    dispatch. No upstream dispatch must happen."""
+    from src.gateway import server as gw
+
+    app = gw.make_gateway_app(skip_router_load=True)
+    app.state.router = _FakeRouter(domain="math-gsm8k")  # DIRECT, non-FC port
+    app.state.orchestrator = _build_orch(tmp_path)
+    client = TestClient(app)
+
+    dispatched = {"called": False}
+
+    async def fake_post(self, *args, **kwargs):
+        dispatched["called"] = True
+        raise AssertionError("must not dispatch when no FC backend is healthy")
+
+    tools = [{"type": "function", "function": {
+        "name": "ls", "description": "list", "parameters": {"type": "object", "properties": {}}}}]
+
+    # Neither 8002 nor omlx healthy — only the non-FC Gemma fallback is up.
+    with patch.object(gw, "_healthy_ports", {gw.HEALTH_FALLBACK_PORT}), \
+         patch("httpx.AsyncClient.post", new=fake_post):
+        resp = client.post("/v1/chat/completions", json={
+            "model": "ailiance",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": tools,
+        })
+
+    assert resp.status_code == 503
+    assert dispatched["called"] is False
+    body = resp.json()
+    assert "function-calling backend" in str(body).lower()
+
+
 def test_auto_engages_for_ailiance_alias_on_deliberate_domain(
     tmp_path: Path,
 ) -> None:
