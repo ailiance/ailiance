@@ -331,9 +331,14 @@ FC_CAPABLE_PORTS: frozenset[int] = frozenset({8002, OMLX_PORT})
 FC_FORCE_ROUTE_PORT: int = 8002
 # When the primary FC backend (8002, Qwen3-Coder-30B on kxkm-ai) is unreachable,
 # fall back to omlx Qwen3-Coder-30B, which also emits valid OpenAI tool_calls
-# (verified 2026-05-31) rather than the hallucinated XML other workers produce.
+# rather than the hallucinated XML other workers produce. The model id MUST
+# match an entry in the omlx :8500 catalog exactly — a non-catalog id makes
+# omlx attempt a HF download and return 404 when the fallback fires (the one
+# moment it is needed). Verified live 2026-06-02 against omlx :8500: this id
+# returns HTTP 200 with a structured tool_calls response on an
+# assistant(tool_calls) → tool → tools[] sequence (no "roles must alternate").
 FC_FALLBACK_PORT: int = OMLX_PORT
-FC_FALLBACK_MODEL: str = "Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"
+FC_FALLBACK_MODEL: str = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit"
 
 # Effective context window each worker actually accepts. Source of truth: the
 # launch flags of the worker process (llama.cpp --ctx-size, mlx_lm.server
@@ -1768,7 +1773,27 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
                 fc_target = FC_FALLBACK_PORT
                 fc_fallback_active = True
             else:
-                fc_target = FC_FORCE_ROUTE_PORT  # both FC backends down — fail loud
+                # Both FC-capable backends are down. Fail LOUD with 503 rather
+                # than re-gating to a non-FC worker: _gate_port(8002) would
+                # silently fall back to Gemma (HEALTH_FALLBACK_PORT), which has
+                # no native function-calling and emits <function=…> XML the
+                # client cannot dispatch — the exact failure this force-route
+                # exists to prevent. A clear 503 lets the caller retry/back off.
+                log.warning(
+                    "fc-force-route: no FC backend healthy (8002 + omlx both down); "
+                    "rejecting tools[] request model=%s tools=%d",
+                    req.model, len(req.tools),
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "type": "service_unavailable",
+                        "message": (
+                            "no function-calling backend is currently available "
+                            "(primary FC worker and omlx fallback are both down)"
+                        ),
+                    },
+                )
             log.info(
                 "fc-force-route: model=%s tools=%d redirect %d -> %d%s",
                 req.model, len(req.tools), worker_port, fc_target,
