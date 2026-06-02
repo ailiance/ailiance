@@ -72,7 +72,7 @@ _DEFAULT_WORKER_URLS = {
     9304: "http://localhost:9304",
     # Qwen3.6-35B-A3B MLX BF16 on Studio (mlx_lm.server :9305)
     9305: "http://localhost:9305",
-    # Qwen3-Next 80B-A3B MoE on kxkm-ai (llama-server, alias 'qwen-32b-awq')
+    # Qwen3-Coder-30B-A3B MoE on kxkm-ai (llama-server, alias 'qwen-32b-awq')
     # reached via the autossh tunnel listening on 0.0.0.0:8002.
     8002: "http://localhost:8002",
     # Granite 4.1 30B Q4_K_M GGUF on kxkm-ai (llama-server :18889)
@@ -252,6 +252,34 @@ def _complexity_estimate(prompt: str) -> str:
     return "medium"
 
 
+def _estimate_prompt_tokens(req_body: dict) -> int:
+    """Cheap char-based prompt-token estimate for context-budget routing.
+
+    ~3.5 chars/token is conservative for mixed English/code, and the tools
+    schema is counted too. Intentionally errs high: a borderline prompt is
+    better rerouted to the big-context backend than rejected by a small
+    worker with "prompt too long". No tokenizer on the hot path.
+    """
+    chars = 0
+    for m in req_body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            chars += len(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict):
+                    chars += len(str(part.get("text", "")))
+    tools = req_body.get("tools")
+    if tools:
+        try:
+            chars += len(json.dumps(tools))
+        except Exception:
+            pass
+    return int(chars / 3.5)
+
+
 # Cascade table: (complexity, domain) → alias override.
 # A ``None`` (or absent key) means "no override". Domain ``_default`` applies
 # when the classifier domain is not explicitly listed.
@@ -286,7 +314,7 @@ def _cascade_pick(domain: str, prompt: str) -> str | None:
 # JSON array in responses). Today only the kxkm-ai vLLM Qwen 32B native-FC
 # worker on port 8002 qualifies; all MLX backends (Mistral-Medium-128B :9301,
 # EuroLLM :9303, Gemma macm1 :8502, Studio MLX :9305/9323-9327) and llama.cpp
-# servers (Gemma :9304, Granite :8003, Qwen-80B via :8002 tunnel when running
+# servers (Gemma :9304, Granite :8003, Qwen3-Coder-30B via :8002 tunnel when running
 # llama-server rather than vLLM) either lack FC support entirely or emit
 # hallucinated XML shapes that downstream parsers cannot dispatch. When a
 # request carries tools[], FC_FORCE_ROUTE_PORT below pins the dispatch to
@@ -295,7 +323,7 @@ def _cascade_pick(domain: str, prompt: str) -> str | None:
 # tools[] is present, the force-route still wins.
 FC_CAPABLE_PORTS: frozenset[int] = frozenset({8002, OMLX_PORT})
 FC_FORCE_ROUTE_PORT: int = 8002
-# When the primary FC backend (8002, Qwen3-Next on kxkm-ai) is unreachable,
+# When the primary FC backend (8002, Qwen3-Coder-30B on kxkm-ai) is unreachable,
 # fall back to omlx Qwen3-Coder-30B, which also emits valid OpenAI tool_calls
 # rather than the hallucinated XML other workers produce. The model id MUST
 # match an entry in the omlx :8500 catalog exactly — a non-catalog id makes
@@ -315,7 +343,7 @@ FC_FALLBACK_MODEL: str = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit"
 # CLI clients read this header off the response and override info.contextWindow
 # accordingly. Numbers verified 2026-05-12 from live ps + worker launch args.
 WORKER_CONTEXT_WINDOWS: dict[int, int] = {
-    8002: 196608,   # llama-server Qwen3-Next-80B-A3B Q4_K_M (--ctx-size 196608)
+    8002: 131072,   # kxkm-ai llama-server Qwen3-Coder-30B-A3B Q4_K_M (--ctx-size 131072, KV in CPU RAM)
     8003: 131072,   # llama-server Granite-4.1-30B Q4_K_M (n_ctx_train 131072)
     8004: 32768,    # Tower Ollama: Qwen3 4B Q4 mascarade fine-tunes (32k default)
     9340: 32768,    # Studio MLX bf16 qwen3-4b-mascarade experts (conservative cap)
@@ -1650,6 +1678,7 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
         # to disable when testing FC support on a new worker.
         # ------------------------------------------------------------------
         fc_fallback_active = False
+        fc_force_routed = False
         if (
             req.tools
             and _fc_force_route_enabled()
@@ -1694,6 +1723,39 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
             forced_port = fc_target
             domain = ""
             worker_port = _gate_port(fc_target)
+            # When the FC force-route redirects to the primary backend (8002),
+            # the request must carry THAT port's model id + auth (qwen-32b-awq +
+            # AILIANCE_QWEN_KEY), not the inbound alias rewrite — otherwise the
+            # kxkm-ai worker gets a foreign model id and no bearer and 401s
+            # ("Invalid API Key", relayed as a misleading auth error). The OMLX
+            # fallback already injects its own override, so scope this to the
+            # primary target.
+            fc_force_routed = fc_target == FC_FORCE_ROUTE_PORT
+
+        # ------------------------------------------------------------------
+        # Context-budget reroute. If the estimated prompt size exceeds the
+        # chosen worker's context window, send the request to the large-context
+        # backend (8002, Qwen3-Coder-30B, 131k) instead of letting the worker
+        # reject it with a 400 "prompt too long". Long agent sessions outgrow
+        # the 32k MLX/omlx models; 8002 has the biggest window in the parc and
+        # is tool-capable. Reuses the FC override path (fc_force_routed) so 8002
+        # receives its served model id + bearer. No-op when 8002 is unhealthy
+        # (the request then degrades to a clean 400 the client can condense on).
+        # ------------------------------------------------------------------
+        if worker_port != FC_FORCE_ROUTE_PORT and FC_FORCE_ROUTE_PORT in _healthy_ports:
+            _wctx = WORKER_CONTEXT_WINDOWS.get(worker_port)
+            if _wctx and WORKER_CONTEXT_WINDOWS.get(FC_FORCE_ROUTE_PORT, 0) > _wctx:
+                _est_tokens = _estimate_prompt_tokens(_trace_req_body)
+                _reply_headroom = min(int(_trace_req_body.get("max_tokens") or 0) or 4096, _wctx // 4)
+                if _est_tokens > _wctx - _reply_headroom:
+                    log.info(
+                        "context-budget reroute: est=%d > ctx[%d]=%d-%d → %d (196k)",
+                        _est_tokens, worker_port, _wctx, _reply_headroom, FC_FORCE_ROUTE_PORT,
+                    )
+                    forced_port = FC_FORCE_ROUTE_PORT
+                    domain = ""
+                    worker_port = _gate_port(FC_FORCE_ROUTE_PORT)
+                    fc_force_routed = True
 
         # Router v0.3 dispatch resolution. Two ways to engage the chain:
         #   (1) explicit  — extra_body.chain_policy from any request,
@@ -1912,8 +1974,14 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
             else None
         )
         _fc_fallback_override = {"model": FC_FALLBACK_MODEL} if fc_fallback_active else None
+        # B-fix: when force-routed to the primary FC backend, that port's
+        # forward override (model + auth_env) MUST win over the inbound alias
+        # rewrite, so the worker receives the model id it serves and the bearer
+        # it requires.
+        _fc_force_override = WORKER_FORWARD_OVERRIDES.get(worker_port) if fc_force_routed else None
         override = (
-            ALIAS_MODEL_REWRITES.get(rewrite_key)
+            _fc_force_override
+            or ALIAS_MODEL_REWRITES.get(rewrite_key)
             or _qwen36_override
             or _omlx_override
             or _fc_fallback_override
@@ -1956,6 +2024,42 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
                     path="stream",
                     auto="0",
                 ).inc()
+
+                # D-fix: the worker responded before any byte was relayed, so we
+                # can still return a clean status (fifo_cm is still held here, so
+                # the outer finally releases the lock on return). Two cases:
+                #  - 5xx / infra failure  -> normalize to a clear 502 so a bare
+                #    relayed upstream status doesn't confuse the client.
+                #  - 4xx client error (e.g. 400 "prompt too long",
+                #    invalid_request) -> pass the REAL status + body through so
+                #    the caller can react (condense context, abort) instead of
+                #    futilely retrying a masked, retriable 502.
+                if worker_resp.status_code >= 400:
+                    _err_text = (await worker_resp.aread()).decode("utf-8", errors="replace")
+                    await worker_resp.aclose()
+                    log.warning(
+                        "upstream worker=%s status=%s body=%s",
+                        worker_port, worker_resp.status_code, _err_text[:300],
+                    )
+                    if worker_resp.status_code >= 500:
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "error": {
+                                    "message": f"upstream worker {worker_port} returned {worker_resp.status_code}",
+                                    "type": "upstream_error",
+                                    "code": 502,
+                                }
+                            },
+                        )
+                    # 4xx: relay the upstream's real status + body verbatim.
+                    try:
+                        _client_err = json.loads(_err_text)
+                    except Exception:
+                        _client_err = {
+                            "error": {"message": _err_text[:500] or "upstream client error", "code": worker_resp.status_code}
+                        }
+                    return JSONResponse(status_code=worker_resp.status_code, content=_client_err)
 
                 # Capture for closure so the lock is released once the
                 # stream is fully consumed (or the client disconnects).
