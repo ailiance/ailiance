@@ -297,9 +297,14 @@ FC_CAPABLE_PORTS: frozenset[int] = frozenset({8002, OMLX_PORT})
 FC_FORCE_ROUTE_PORT: int = 8002
 # When the primary FC backend (8002, Qwen3-Next on kxkm-ai) is unreachable,
 # fall back to omlx Qwen3-Coder-30B, which also emits valid OpenAI tool_calls
-# (verified 2026-05-31) rather than the hallucinated XML other workers produce.
+# rather than the hallucinated XML other workers produce. The model id MUST
+# match an entry in the omlx :8500 catalog exactly — a non-catalog id makes
+# omlx attempt a HF download and return 404 when the fallback fires (the one
+# moment it is needed). Verified live 2026-06-02 against omlx :8500: this id
+# returns HTTP 200 with a structured tool_calls response on an
+# assistant(tool_calls) → tool → tools[] sequence (no "roles must alternate").
 FC_FALLBACK_PORT: int = OMLX_PORT
-FC_FALLBACK_MODEL: str = "Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"
+FC_FALLBACK_MODEL: str = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit"
 
 # Effective context window each worker actually accepts. Source of truth: the
 # launch flags of the worker process (llama.cpp --ctx-size, mlx_lm.server
