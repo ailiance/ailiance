@@ -50,6 +50,12 @@ from src.gateway.inline_files import (
     rewrite_input_files,
 )
 from src.gateway.observability import track_chat
+from src.gateway.schgen import (
+    SCHGEN_ALIAS as _SCHGEN_PRIMARY_ALIAS,  # noqa: F401  (introspection)
+    SchGenError,
+    handle_schgen_orchestration,
+    probe_upstreams as schgen_probe_upstreams,
+)
 from src.gateway.training.admin import make_training_router
 from src.gateway.training.orchestrator import TrainingOrchestrator, build_training_503
 from src.gateway.training.studio_ops import (
@@ -565,6 +571,24 @@ def _compute_public_aliases() -> list[str]:
 
 
 ALL_PUBLIC_ALIASES: list[str] = _compute_public_aliases()
+
+
+# ---------------------------------------------------------------------------
+# SchGen orchestration aliases (Sprint S4, 2026-06-02).
+#
+# These aliases are NOT routed via MODEL_FORCE_MAP / WORKER_URLS — the
+# handler glues 3 services together (BM25 selector + LLM :9362 + executor
+# :9410) and returns a synthesized .kicad_sch payload. The dispatcher in
+# ``chat_completions`` short-circuits to ``handle_schgen_orchestration``
+# whenever ``req.model`` matches one of these. They are added to the public
+# /v1/models surface explicitly (the liveness filter excepts them, since
+# they have no single backing port to probe).
+# ---------------------------------------------------------------------------
+_SCHGEN_ALIASES: frozenset[str] = frozenset({"ailiance-schgen-kicad"})
+
+for _schgen_alias in _SCHGEN_ALIASES:
+    if _schgen_alias not in ALL_PUBLIC_ALIASES:
+        ALL_PUBLIC_ALIASES.append(_schgen_alias)
 
 
 def _warn_force_map_worker_drift() -> None:
@@ -1348,7 +1372,9 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
         # (it's classifier-dispatched) so it is always kept.
         ids = [
             a for a in ids
-            if a == "ailiance" or EFFECTIVE_FORCE_MAP.get(a) in _healthy_ports
+            if a == "ailiance"
+            or a in _SCHGEN_ALIASES
+            or EFFECTIVE_FORCE_MAP.get(a) in _healthy_ports
         ]
         training = request.app.state.training
         unloaded = (
@@ -1535,6 +1561,59 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
                     ),
                 },
             )
+
+        # ------------------------------------------------------------------
+        # SchGen orchestration short-circuit (Sprint S4).
+        # When the caller picks ``ailiance-schgen-kicad``, the request is
+        # NOT proxied to a single worker — instead it goes through the
+        # BM25 → LLM :9362 → executor :9410 pipeline. Streaming is not
+        # supported on this alias (the executor only emits a final
+        # .kicad_sch artifact). All other aliases continue unchanged.
+        # ------------------------------------------------------------------
+        if req.model in _SCHGEN_ALIASES:
+            if req.stream:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "type": "invalid_request_error",
+                        "message": (
+                            f"Model '{req.model}' does not support streaming "
+                            "(non-incremental .kicad_sch synthesis)."
+                        ),
+                    },
+                )
+            user_prompt = _last_user_text(req)
+            if not user_prompt:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "type": "invalid_request_error",
+                        "message": "SchGen requires a non-empty user message.",
+                    },
+                )
+            extra = req.extra_body or {}
+            schematic_name = extra.get("schematic_name")
+            try:
+                payload = await handle_schgen_orchestration(
+                    user_prompt=user_prompt,
+                    http_client=http_client,
+                    max_tokens=req.max_tokens or 4096,
+                    temperature=req.temperature if req.temperature is not None else 0.2,
+                    schematic_name=schematic_name,
+                )
+            except SchGenError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail={
+                        "type": "schgen_error",
+                        "code": exc.code,
+                        "message": exc.message,
+                    },
+                ) from exc
+            requests_total.labels(
+                model=req.model, status="200", path="schgen", auto="0",
+            ).inc()
+            return JSONResponse(content=payload)
 
         # Inline file extraction: replace any input_file blocks in
         # messages[].content with text blocks carrying the extracted
