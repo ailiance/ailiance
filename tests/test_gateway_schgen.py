@@ -172,13 +172,18 @@ def test_orchestration_happy_path():
     assert out["model"] == SCHGEN_ALIAS
     assert out["object"] == "chat.completion"
     assert out["choices"][0]["message"]["role"] == "assistant"
-    sch = base64.b64decode(out["choices"][0]["message"]["content"]).decode()
+    # S5-fix: content is raw utf-8 .kicad_sch text (no b64 envelope).
+    sch = out["choices"][0]["message"]["content"]
+    assert isinstance(sch, str)
     assert sch.startswith("(kicad_sch")
     a = out["ailiance"]
     assert a["alias"] == SCHGEN_ALIAS
     assert a["base_model"] == "gpt-oss-20b-BF16"
     assert a["lora"] == ["schgen-kicad"]
     assert a["kicad_sch_bytes"] > 0
+    # Legacy b64 envelope is still mirrored on the extension for binary-safe clients.
+    assert a["kicad_sch_b64"]
+    assert base64.b64decode(a["kicad_sch_b64"]).decode("utf-8") == sch
     assert a["dsl_python"].startswith("from modules import *")
     assert len(a["selected_symbols"]) > 0
     t = a["trace"]
@@ -253,3 +258,23 @@ def test_schgen_alias_has_inventory_entry():
     assert inv.alias == SCHGEN_ALIAS
     assert "schgen-kicad" in inv.lora
     assert "gpt-oss" in inv.base_model.lower()
+
+
+
+def test_orchestration_content_is_raw_text_and_b64_on_extension():
+    """S5-fix: choices[0].message.content must be raw utf-8 .kicad_sch text,
+    while the base64 envelope is mirrored on extensions.ailiance.kicad_sch_b64
+    for legacy binary-safe consumers."""
+    raw_sch = "(kicad_sch (version 20231120) (generator schgen))"
+    client = _FakeAsyncClient(
+        exec_response={"kicad_sch_b64": base64.b64encode(raw_sch.encode()).decode()},
+    )
+    out = _run(handle_schgen_orchestration(
+        user_prompt="single resistor",
+        http_client=client,
+    ))
+    content = out["choices"][0]["message"]["content"]
+    assert content == raw_sch  # raw, no b64
+    b64 = out["ailiance"]["kicad_sch_b64"]
+    assert base64.b64decode(b64).decode("utf-8") == raw_sch
+

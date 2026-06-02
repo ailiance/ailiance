@@ -10,10 +10,11 @@ The handler is invoked from ``server.py`` at the top of ``chat_completions``
 whenever ``req.model == "ailiance-schgen-kicad"``, short-circuiting the
 classifier/cascade/FC machinery.
 
-Response shape — OpenAI-compat, kicad_sch carried in ``choices[0].message.content``
-as base64. Trace metadata (durations, code length, errors) is stamped onto
-``ailiance`` (top-level extension field) so observability is preserved without
-breaking SDKs that don't surface response headers.
+Response shape — OpenAI-compat, kicad_sch raw S-expression text carried in
+``choices[0].message.content`` (utf-8). The base64-encoded binary form remains
+mirrored on ``extensions.ailiance.kicad_sch_b64`` for clients that prefer the
+legacy binary-safe envelope. Trace metadata (durations, code length, errors)
+is stamped onto ``ailiance`` (top-level extension field).
 """
 from __future__ import annotations
 
@@ -416,9 +417,17 @@ async def handle_schgen_orchestration(
         ) from exc
     exec_ms = round((time.perf_counter() - t0) * 1000, 1)
     kicad_sch_b64 = exec_resp.get("kicad_sch_b64", "")
-    sch_bytes = (
-        len(base64.b64decode(kicad_sch_b64)) if kicad_sch_b64 else 0
-    )
+    if kicad_sch_b64:
+        sch_raw_bytes = base64.b64decode(kicad_sch_b64)
+        sch_bytes = len(sch_raw_bytes)
+        try:
+            kicad_sch_text = sch_raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            # `.kicad_sch` is always utf-8 — defensive fallback only.
+            kicad_sch_text = sch_raw_bytes.decode("utf-8", errors="replace")
+    else:
+        sch_bytes = 0
+        kicad_sch_text = ""
 
     total_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
@@ -450,7 +459,7 @@ async def handle_schgen_orchestration(
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": kicad_sch_b64,
+                    "content": kicad_sch_text,
                 },
                 "finish_reason": "stop",
             }
