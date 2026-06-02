@@ -1660,7 +1660,27 @@ def make_gateway_app(skip_router_load: bool = False) -> FastAPI:
                 fc_target = FC_FALLBACK_PORT
                 fc_fallback_active = True
             else:
-                fc_target = FC_FORCE_ROUTE_PORT  # both FC backends down — fail loud
+                # Both FC-capable backends are down. Fail LOUD with 503 rather
+                # than re-gating to a non-FC worker: _gate_port(8002) would
+                # silently fall back to Gemma (HEALTH_FALLBACK_PORT), which has
+                # no native function-calling and emits <function=…> XML the
+                # client cannot dispatch — the exact failure this force-route
+                # exists to prevent. A clear 503 lets the caller retry/back off.
+                log.warning(
+                    "fc-force-route: no FC backend healthy (8002 + omlx both down); "
+                    "rejecting tools[] request model=%s tools=%d",
+                    req.model, len(req.tools),
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "type": "service_unavailable",
+                        "message": (
+                            "no function-calling backend is currently available "
+                            "(primary FC worker and omlx fallback are both down)"
+                        ),
+                    },
+                )
             log.info(
                 "fc-force-route: model=%s tools=%d redirect %d -> %d%s",
                 req.model, len(req.tools), worker_port, fc_target,
