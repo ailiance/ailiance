@@ -322,6 +322,39 @@ def test_orchestration_recovers_when_dsl_only_in_reasoning_field():
     )
 
 
+def test_orchestration_surfaces_llm_truncated_on_finish_reason_length():
+    """When vLLM returns finish_reason=length, the handler must raise
+    ``llm_truncated`` (502) rather than passing a half-written DSL to the
+    executor which would then surface a confusing syntax error."""
+    llm_payload = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {
+                    "content": (
+                        "```python\n"
+                        "from modules.kicad_sch_interface import *\n"
+                        "connect_pins(\"#PWR_"
+                    ),
+                },
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 2500,
+            "completion_tokens": 4096,
+            "total_tokens": 6596,
+        },
+    }
+    client = _FakeAsyncClient(llm_response=llm_payload)
+    with pytest.raises(schgen_mod.handler.SchGenError) as exc:
+        _run(handle_schgen_orchestration(
+            user_prompt="big STM32F103 decoupling",
+            http_client=client,
+        ))
+    assert exc.value.code == "llm_truncated"
+    assert exc.value.status_code == 502
+
+
 def test_orchestration_writes_trace_jsonl():
     client = _FakeAsyncClient()
     _run(handle_schgen_orchestration(user_prompt="capacitor 0.1uF", http_client=client))

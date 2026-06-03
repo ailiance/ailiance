@@ -377,7 +377,7 @@ async def handle_schgen_orchestration(
     *,
     user_prompt: str,
     http_client: httpx.AsyncClient,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
     temperature: float = 0.2,
     schematic_name: str | None = None,
 ) -> dict:
@@ -425,8 +425,32 @@ async def handle_schgen_orchestration(
         ) from exc
     llm_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    message = llm_resp.get("choices", [{}])[0].get("message", {}) or {}
+    choice0 = llm_resp.get("choices", [{}])[0] or {}
+    finish_reason = choice0.get("finish_reason") or ""
+    message = choice0.get("message", {}) or {}
     raw_content, reasoning_field_fallback = _pick_message_text(message)
+    if finish_reason == "length":
+        # vLLM hit max_tokens — the DSL is almost certainly truncated mid-call
+        # (unterminated string / unmatched bracket) and will fail executor
+        # syntax check. Surface a dedicated error rather than letting the
+        # executor return a confusing "closing parenthesis ']' does not match"
+        # message that masks the real cause.
+        log.warning(
+            "schgen.llm_truncated",
+            req_id=req_id,
+            max_tokens=max_tokens,
+            completion_tokens=(llm_resp.get("usage") or {}).get(
+                "completion_tokens"
+            ),
+        )
+        raise SchGenError(
+            "llm_truncated",
+            f"LLM hit max_tokens={max_tokens} before completing the DSL "
+            "(finish_reason=length). Retry with a larger max_tokens "
+            "(the model context window is 16384 tokens; the prompt uses "
+            "~2500 leaving ~13000 for generation).",
+            status_code=502,
+        )
     if reasoning_field_fallback:
         log.warning(
             "schgen.reasoning_field_fallback",
