@@ -206,6 +206,27 @@ _FINAL_RE = re.compile(
 _FENCE_RE = re.compile(r"```(?:python)?\s*(.*?)```", re.DOTALL)
 
 
+def _pick_message_text(message: dict) -> tuple[str, bool]:
+    """Return (text, used_reasoning_fallback) from an OpenAI-compat message.
+
+    vLLM serving gpt-oss-20b intermittently puts the entire response into
+    ``message.reasoning`` (or ``message.reasoning_content``) and leaves
+    ``message.content`` null/empty. When that happens, fall back to the
+    reasoning field so the DSL can still be extracted.
+
+    The caller is expected to log a structured WARN when the bool is True
+    so the rate of fallback can be monitored.
+    """
+    content = message.get("content") or ""
+    if content.strip():
+        return content, False
+    for key in ("reasoning", "reasoning_content"):
+        alt = message.get(key) or ""
+        if isinstance(alt, str) and alt.strip():
+            return alt, True
+    return content, False
+
+
 def _extract_dsl(content: str) -> str:
     """Pull the Python DSL out of the LLM response.
 
@@ -301,6 +322,12 @@ async def _llm_call(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": False,
+        # gpt-oss-20b on vLLM intermittently dumps the full DSL into
+        # `message.reasoning` instead of `message.content` when reasoning
+        # mode is left on default ("medium"). Forcing "low" reduces the
+        # probability of that split; the fallback in
+        # `_pick_message_text` below catches the residual cases.
+        "reasoning_effort": "low",
     }
     r = await http_client.post(
         f"{SCHGEN_LLM_URL}/v1/chat/completions",
@@ -398,9 +425,16 @@ async def handle_schgen_orchestration(
         ) from exc
     llm_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    raw_content = (
-        llm_resp.get("choices", [{}])[0].get("message", {}).get("content", "")
-    )
+    message = llm_resp.get("choices", [{}])[0].get("message", {}) or {}
+    raw_content, reasoning_field_fallback = _pick_message_text(message)
+    if reasoning_field_fallback:
+        log.warning(
+            "schgen.reasoning_field_fallback",
+            req_id=req_id,
+            reasoning_field_fallback=True,
+            content_len=len(message.get("content") or ""),
+            reasoning_len=len(raw_content),
+        )
     usage = llm_resp.get("usage", {}) or {}
     dsl = _extract_dsl(raw_content)
     code_len = len(dsl)

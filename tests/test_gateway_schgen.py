@@ -25,7 +25,11 @@ from src.gateway.schgen import (
     SchGenError,
     handle_schgen_orchestration,
 )
-from src.gateway.schgen.handler import _build_messages, _extract_dsl
+from src.gateway.schgen.handler import (
+    _build_messages,
+    _extract_dsl,
+    _pick_message_text,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +105,57 @@ def test_extract_dsl_empty_raises():
     with pytest.raises(SchGenError) as exc:
         _extract_dsl("")
     assert exc.value.code == "llm_empty_response"
+
+
+def test_pick_message_text_prefers_content():
+    msg = {"content": "hello", "reasoning": "ignored"}
+    text, used_fallback = _pick_message_text(msg)
+    assert text == "hello"
+    assert used_fallback is False
+
+
+def test_pick_message_text_falls_back_to_reasoning_when_content_null():
+    # vLLM gpt-oss-20b intermittent bug: full DSL ends up in `reasoning`
+    # and `content` is null/empty.
+    msg = {
+        "content": None,
+        "reasoning": (
+            "from modules.kicad_sch_interface import *\n"
+            "add_schematic_symbol('Device', 'R', 'R1')\n"
+        ),
+    }
+    text, used_fallback = _pick_message_text(msg)
+    assert used_fallback is True
+    assert "add_schematic_symbol" in text
+
+
+def test_pick_message_text_falls_back_on_empty_string_content():
+    msg = {"content": "   ", "reasoning_content": "from modules import *"}
+    text, used_fallback = _pick_message_text(msg)
+    assert used_fallback is True
+    assert text == "from modules import *"
+
+
+def test_pick_message_text_no_text_anywhere():
+    text, used_fallback = _pick_message_text({"content": "", "reasoning": ""})
+    assert text == ""
+    assert used_fallback is False
+
+
+def test_extract_dsl_from_reasoning_fallback_yields_dsl():
+    """End-to-end: reasoning-field payload routed through _extract_dsl."""
+    msg = {
+        "content": None,
+        "reasoning": (
+            "from modules.kicad_sch_interface import add_schematic_symbol\n"
+            "add_schematic_symbol('Device', 'R', 'R1')\n"
+        ),
+    }
+    raw, used_fallback = _pick_message_text(msg)
+    assert used_fallback
+    dsl = _extract_dsl(raw)
+    assert "add_schematic_symbol" in dsl
+    assert dsl.startswith("from modules.kicad_sch_interface")
 
 
 def test_build_messages_contains_symbols():
@@ -225,6 +280,46 @@ def test_orchestration_exec_unreachable_maps_to_503():
         _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
     assert exc.value.status_code == 503
     assert exc.value.code == "exec_unreachable"
+
+
+def test_orchestration_sends_reasoning_effort_low():
+    """Each LLM POST must carry `reasoning_effort=low` to reduce the
+    rate of vLLM gpt-oss-20b dumping the DSL into `reasoning`."""
+    client = _FakeAsyncClient()
+    _run(handle_schgen_orchestration(user_prompt="hello", http_client=client))
+    llm_call = next(c for c in client.calls if "9362" in c[0])
+    assert llm_call[1].get("reasoning_effort") == "low"
+
+
+def test_orchestration_recovers_when_dsl_only_in_reasoning_field():
+    """vLLM intermittent bug: content=null but reasoning carries the full DSL.
+    The handler must transparently extract the DSL and complete the request."""
+    llm_payload = {
+        "choices": [
+            {
+                "message": {
+                    "content": None,
+                    "reasoning": (
+                        "<|channel|>final<|message|>```python\n"
+                        "from modules.kicad_sch_interface import *\n"
+                        "add_schematic_symbol('Device', 'R', 'R1')\n"
+                        "```<|end|>"
+                    ),
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+    }
+    client = _FakeAsyncClient(llm_response=llm_payload)
+    out = _run(handle_schgen_orchestration(
+        user_prompt="10K pullup R1 between VCC and SDA",
+        http_client=client,
+    ))
+    # Pipeline must complete end-to-end despite the empty content field.
+    assert out["choices"][0]["message"]["content"].startswith("(kicad_sch")
+    assert out["ailiance"]["dsl_python"].startswith(
+        "from modules.kicad_sch_interface"
+    )
 
 
 def test_orchestration_writes_trace_jsonl():
