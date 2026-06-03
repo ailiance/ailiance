@@ -43,6 +43,12 @@ SCHGEN_ALIAS = "ailiance-schgen-kicad"
 SCHGEN_LLM_URL = os.environ.get(
     "SCHGEN_LLM_URL", "http://localhost:9362"
 )
+SCHGEN_LLM_BACKUP_URL = os.environ.get(
+    "SCHGEN_LLM_BACKUP_URL", ""
+)
+SCHGEN_LLM_BACKUP_MODEL = os.environ.get(
+    "SCHGEN_LLM_BACKUP_MODEL", SCHGEN_LLM_MODEL if "SCHGEN_LLM_MODEL" in dir() else ""
+)
 SCHGEN_EXEC_URL = os.environ.get(
     "SCHGEN_EXEC_URL", "http://localhost:9410"
 )
@@ -329,11 +335,51 @@ async def _llm_call(
         # `_pick_message_text` below catches the residual cases.
         "reasoning_effort": "low",
     }
-    r = await http_client.post(
-        f"{SCHGEN_LLM_URL}/v1/chat/completions",
-        json=body,
-        timeout=SCHGEN_TIMEOUT_S,
-    )
+    async def _try(url: str, model: str | None) -> httpx.Response:
+        local_body = dict(body)
+        if model:
+            local_body["model"] = model
+        return await http_client.post(
+            f"{url}/v1/chat/completions",
+            json=local_body,
+            timeout=SCHGEN_TIMEOUT_S,
+        )
+
+    primary_err: Exception | None = None
+    r = None
+    try:
+        r = await _try(SCHGEN_LLM_URL, None)
+        if r.status_code >= 500:
+            primary_err = SchGenError(
+                "llm_upstream_error",
+                f"LLM primary {SCHGEN_LLM_URL} returned {r.status_code}: {r.text[:200]}",
+                status_code=502,
+            )
+            r = None
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+        primary_err = exc
+        r = None
+
+    if r is None and SCHGEN_LLM_BACKUP_URL:
+        log.warning("schgen.failover", primary=SCHGEN_LLM_URL, backup=SCHGEN_LLM_BACKUP_URL, error=str(primary_err))
+        backup_model = SCHGEN_LLM_BACKUP_MODEL or None
+        r = await _try(SCHGEN_LLM_BACKUP_URL, backup_model)
+        if r.status_code >= 500:
+            raise SchGenError(
+                "llm_upstream_error",
+                f"LLM backup {SCHGEN_LLM_BACKUP_URL} returned {r.status_code}: {r.text[:200]}",
+                status_code=502,
+            )
+
+    if r is None:
+        if isinstance(primary_err, SchGenError):
+            raise primary_err
+        raise SchGenError(
+            "llm_upstream_error",
+            f"LLM primary {SCHGEN_LLM_URL} unreachable and no backup configured: {primary_err}",
+            status_code=502,
+        )
+
     if r.status_code >= 500:
         raise SchGenError(
             "llm_upstream_error",
