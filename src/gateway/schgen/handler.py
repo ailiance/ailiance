@@ -34,6 +34,8 @@ from fastapi import HTTPException
 
 log = structlog.get_logger("schgen")
 
+from .dsl_fixup import fixup_dsl_lib_ids  # noqa: E402  (kept near logger init)
+
 # ---------------------------------------------------------------------------
 # Config — env-overridable so the same code can target staging / dev.
 # ---------------------------------------------------------------------------
@@ -517,6 +519,10 @@ async def handle_schgen_orchestration(
         )
     usage = llm_resp.get("usage", {}) or {}
     dsl = _extract_dsl(raw_content)
+    # Sprint #65: fuzzy-fix lib_ids the LoRA stripped (e.g. MCP23017 ->
+    # MCP23017x-x-SO) against the BM25 candidate set we just retrieved.
+    bm25_lib_ids_main = [f"{h.lib_name}:{h.name}" for h in hits]
+    dsl, dsl_fixups = fixup_dsl_lib_ids(dsl, bm25_lib_ids_main, logger=log)
     code_len = len(dsl)
 
     # --- Executor -------------------------------------------------------
@@ -580,6 +586,11 @@ async def handle_schgen_orchestration(
         retry_raw, _ = _pick_message_text(retry_message)
         try:
             retry_dsl = _extract_dsl(retry_raw)
+            retry_dsl, retry_fixups = fixup_dsl_lib_ids(
+                retry_dsl, bm25_lib_ids_main, logger=log
+            )
+            if retry_fixups:
+                dsl_fixups = (dsl_fixups or []) + retry_fixups
         except SchGenError as extract_err:
             log.warning(
                 "schgen.dsl_retry_extract_failed",
@@ -642,6 +653,7 @@ async def handle_schgen_orchestration(
         "kicad_sch_bytes": sch_bytes,
         "llm_usage": usage,
         "dsl_retried": dsl_retried,
+        "dsl_lib_id_fixups": dsl_fixups,
     }
     _emit_trace(trace)
     log.info("schgen.success", **trace)
