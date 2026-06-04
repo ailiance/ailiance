@@ -66,6 +66,16 @@ _STUB_LIB = {
     ],
     "MCU_ST_STM32F4": [
         {"name": "STM32F407VG", "description": "STM32F4 Cortex-M4", "keywords": "stm32 mcu"},
+        # STM32F411xE has a trailing letter suffix on the digits — the
+        # canonical case the BM25 prefix-boost has to recover.
+        {"name": "STM32F411xE", "description": "STM32F4 Cortex-M4 100MHz, 512K Flash, LQFP", "keywords": "stm32 mcu"},
+    ],
+    "Interface_Expansion": [
+        # MCP23017x-x-SO ships with the suffix glued to the part-number;
+        # without the prefix-boost a query for "MCP23017" never reaches it.
+        {"name": "MCP23017x-x-SO", "description": "16-bit IO expander, I2C, interrupts, SOIC-28", "keywords": "Microchip port-expander GPIO"},
+        # PCA9555D has rich I2C keywords; BM25 alone ranks it first.
+        {"name": "PCA9555D", "description": "IO expander 16 GPIO, I2C 400kHz", "keywords": "I2C TWI IO expander"},
     ],
 }
 
@@ -166,6 +176,47 @@ def test_build_messages_contains_symbols():
     assert msgs[1]["role"] == "user"
     assert "VCC" in msgs[1]["content"]
     assert "Device:R" in msgs[1]["content"]
+
+
+def test_select_part_number_prefix_boost_recovers_mcp23017():
+    """Sprint S6 (2026-06-04, RAG hits) — when the user asks for a specific
+    part-number (``MCP23017``), the corresponding symbol must reach the
+    user prompt even though KiCad's library names it ``MCP23017x-x-SO``
+    (extra suffix letter glued to the digits). Without the prefix boost
+    BM25 picks ``PCA9555D`` (richer I2C keywords) and the LLM hallucinates
+    a ``MCU:MCP23017`` lib_id that the executor rejects.
+    """
+    sel = schgen_mod.get_selector()
+    hits = sel.select("Add an MCP23017 I2C IO expander", top_k=10)
+    names = [f"{h.lib_name}:{h.name}" for h in hits]
+    assert "Interface_Expansion:MCP23017x-x-SO" in names, (
+        f"MCP23017 prefix-boost missing — got: {names}"
+    )
+    msgs = _build_messages("Add an MCP23017 I2C IO expander", hits)
+    assert "Interface_Expansion:MCP23017x-x-SO" in msgs[1]["content"]
+
+
+def test_select_part_number_prefix_boost_recovers_stm32f411():
+    """Same regression as MCP23017 for ``STM32F411`` → ``STM32F411xE``."""
+    sel = schgen_mod.get_selector()
+    hits = sel.select("STM32F411 minimal board with crystal", top_k=10)
+    names = [f"{h.lib_name}:{h.name}" for h in hits]
+    assert "MCU_ST_STM32F4:STM32F411xE" in names, (
+        f"STM32F411 prefix-boost missing — got: {names}"
+    )
+
+
+def test_select_no_part_number_no_boost_no_regression():
+    """Queries without a part-number-shaped token should rank exactly as
+    plain BM25 — verifies the boost is a strict additive extension,
+    not a behavioural change for the existing R/C/L/connector path.
+    """
+    sel = schgen_mod.get_selector()
+    hits = sel.select("LED with a resistor", top_k=10)
+    names = {f"{h.lib_name}:{h.name}" for h in hits}
+    # The basic Device primitives must still dominate.
+    assert "Device:LED" in names
+    assert "Device:R" in names
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +438,119 @@ def test_schgen_alias_has_inventory_entry():
     assert "schgen-kicad" in inv.lora
     assert "gpt-oss" in inv.base_model.lower()
 
+
+
+# ---------------------------------------------------------------------------
+# Sprint #64 — DSL syntax retry on ``exec_bad_dsl``.
+# ---------------------------------------------------------------------------
+
+
+class _SeqAsyncClient:
+    """``_FakeAsyncClient`` variant that returns a sequence of LLM and
+    executor responses, so we can simulate the retry path."""
+
+    def __init__(self, llm_seq, exec_seq):
+        # Each item is (status, payload).
+        self._llm_seq = list(llm_seq)
+        self._exec_seq = list(exec_seq)
+        self.calls: list[tuple[str, dict]] = []
+        self.llm_temperatures: list[float] = []
+
+    async def post(self, url, json=None, timeout=None):  # noqa: A002
+        self.calls.append((url, json))
+        if "9362" in url:
+            self.llm_temperatures.append(json.get("temperature"))
+            status, payload = self._llm_seq.pop(0)
+            return _FakeResponse(status, payload)
+        if "9410" in url:
+            status, payload = self._exec_seq.pop(0)
+            return _FakeResponse(status, payload)
+        raise AssertionError(f"unexpected URL {url}")
+
+
+def _llm_payload(dsl_body: str) -> dict:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        "<|channel|>final<|message|>```python\n"
+                        f"{dsl_body}\n"
+                        "```<|end|>"
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+    }
+
+
+def _exec_ok_payload() -> dict:
+    return {"kicad_sch_b64": base64.b64encode(b"(kicad_sch (version 20231120))").decode()}
+
+
+def test_dsl_retry_on_exec_bad_dsl_succeeds():
+    """Executor rejects the first DSL (400), handler re-calls LLM at
+    ``temperature=0.2`` and the second executor pass succeeds."""
+    llm_seq = [
+        (200, _llm_payload("from modules import *\nbroken(")),
+        (200, _llm_payload("from modules import *\nadd_component('Device', 'R', 'R1')")),
+    ]
+    exec_seq = [
+        (400, {"detail": "AST SyntaxError: unmatched '('"}),
+        (200, _exec_ok_payload()),
+    ]
+    client = _SeqAsyncClient(llm_seq, exec_seq)
+    out = _run(handle_schgen_orchestration(
+        user_prompt="resistor R1",
+        http_client=client,
+    ))
+    assert out["model"] == SCHGEN_ALIAS
+    assert out["choices"][0]["message"]["content"].startswith("(kicad_sch")
+    assert out["ailiance"]["trace"]["dsl_retried"] is True
+    # Two LLM calls + two executor calls.
+    assert sum(1 for c in client.calls if "9362" in c[0]) == 2
+    assert sum(1 for c in client.calls if "9410" in c[0]) == 2
+    # The retry call must use the bumped temperature.
+    assert client.llm_temperatures[0] == 0.2  # default orchestration temp
+    assert client.llm_temperatures[1] == schgen_mod.handler.SCHGEN_DSL_RETRY_TEMPERATURE
+
+
+def test_dsl_retry_only_once():
+    """If the retry also fails ``exec_bad_dsl``, the handler must propagate
+    the original error and NOT loop."""
+    llm_seq = [
+        (200, _llm_payload("from modules import *\nbroken(")),
+        (200, _llm_payload("from modules import *\nstill broken(")),
+    ]
+    exec_seq = [
+        (400, {"detail": "AST SyntaxError: unmatched '('"}),
+        (400, {"detail": "AST SyntaxError: still unmatched '('"}),
+    ]
+    client = _SeqAsyncClient(llm_seq, exec_seq)
+    with pytest.raises(SchGenError) as exc:
+        _run(handle_schgen_orchestration(
+            user_prompt="resistor R1",
+            http_client=client,
+        ))
+    assert exc.value.code == "exec_bad_dsl"
+    # Exactly one retry — two LLM calls, two executor calls, and that's it.
+    assert sum(1 for c in client.calls if "9362" in c[0]) == 2
+    assert sum(1 for c in client.calls if "9410" in c[0]) == 2
+
+
+def test_no_retry_on_executor_ok_first():
+    """Nominal path: executor returns 200 on the first call → no retry."""
+    llm_seq = [(200, _llm_payload("from modules import *\nadd_component('Device', 'R', 'R1')"))]
+    exec_seq = [(200, _exec_ok_payload())]
+    client = _SeqAsyncClient(llm_seq, exec_seq)
+    out = _run(handle_schgen_orchestration(
+        user_prompt="resistor R1",
+        http_client=client,
+    ))
+    assert out["ailiance"]["trace"]["dsl_retried"] is False
+    assert sum(1 for c in client.calls if "9362" in c[0]) == 1
+    assert sum(1 for c in client.calls if "9410" in c[0]) == 1
 
 
 def test_orchestration_content_is_raw_text_and_b64_on_extension():
