@@ -52,6 +52,11 @@ _STOPWORDS: frozenset[str] = frozenset({
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
+# Part-number-like tokens contain at least one digit and one letter and are
+# at least 4 chars long (drops noise like "5v", "3v3", "16", "24").
+# Matches "mcp23017", "esp32", "stm32f411", "lm7805", "pca9555d", "atmega328p".
+_PART_NUMBER_RE = re.compile(r"^(?=.*\d)(?=.*[a-z])[a-z0-9]{4,}$")
+
 
 def _strip_quotes(s: object) -> str:
     if not isinstance(s, str):
@@ -188,6 +193,9 @@ class BM25SymbolSelector:
         self._index_by_libname: dict[tuple[str, str], int] = {}
         self._docs: list[SymbolHit] = []     # parallel to _tokens
         self._tokens: list[list[str]] = []
+        # Set of (digit-containing) name tokens per doc for prefix-boost.
+        # Stored separately from BM25 corpus so scoring stays deterministic.
+        self._name_tokens: list[frozenset[str]] = []
         self._bm25 = None
         self._load()
 
@@ -216,6 +224,19 @@ class BM25SymbolSelector:
                 )
                 self._index_by_libname[(lib_clean, name)] = len(self._docs)
                 self._tokens.append(toks)
+                # Index name tokens that look like part-numbers (contain a
+                # digit and ≥4 chars). Used by ``select()`` to recover hits
+                # when the user query and the symbol name share a part-number
+                # prefix that the strict tokenizer split apart, e.g.
+                # query "MCP23017" vs symbol "MCP23017x-x-SO" → name-tokens
+                # contain "mcp23017x", and the prefix-boost in ``select()``
+                # rewards docs where any name-token startswith the query
+                # part-number token.
+                name_toks = frozenset(
+                    t for t in tokenize(name, keep_short=True)
+                    if any(c.isdigit() for c in t) and len(t) >= 4
+                )
+                self._name_tokens.append(name_toks)
                 self._docs.append(SymbolHit(
                     lib_name=lib_clean, name=name, score=0.0, description=desc,
                 ))
@@ -244,6 +265,8 @@ class BM25SymbolSelector:
         if not q_toks:
             q_toks = []
         scores = self._bm25.get_scores(q_toks)
+        # Convert to mutable list (rank_bm25 returns numpy arrays).
+        scores = [float(s) for s in scores]
         # apply forced-lib boost
         boost = self._forced_lib_boost
         forced = set(self._force_libs)
@@ -253,6 +276,42 @@ class BM25SymbolSelector:
                 (s + boost) if (s > 0 and self._docs[i].lib_name in forced) else s
                 for i, s in enumerate(scores)
             ]
+        # Part-number prefix-boost (Sprint S6 2026-06-04, RAG hit recovery).
+        # When a user query contains a part-number-like token (e.g.
+        # "mcp23017", "esp32", "stm32f411", "lm7805"), BM25 alone will miss
+        # any symbol whose name has the part-number with an extra suffix
+        # letter — KiCad's library convention bolts on package/variant
+        # suffixes (``MCP23017x-x-SO``, ``ATmega328P``, ``STM32F411xE``).
+        # The strict tokenizer splits ``MCP23017x-x-SO`` into
+        # ``[mcp23017x, x, so]`` so the query token ``mcp23017`` never
+        # matches. Here we award a substantial boost (5.0, on par with
+        # one strong BM25 hit) to any doc whose name-tokens prefix-match
+        # the query part-number — restoring the dominant hit without
+        # touching the index or BM25 scoring.
+        q_parts = [t for t in q_toks if _PART_NUMBER_RE.match(t)]
+        if q_parts:
+            # Both exact and prefix matches are boosted: BM25's IDF scoring
+            # under-weights a single-term hit even when that term is the
+            # part-number itself (e.g. ``atmega328p`` matches ``ATmega328P-A``
+            # exactly but loses to noisy multi-term hits like Oscillator
+            # entries that match generic words ``arduino``/``crystal``).
+            # Awarding a flat 10.0 to any doc whose name carries the
+            # part-number ensures the actual target part dominates regardless
+            # of how many noise terms surround the query.
+            name_match_boost = 10.0
+            for i, name_toks in enumerate(self._name_tokens):
+                if not name_toks:
+                    continue
+                hit_match = False
+                for qp in q_parts:
+                    for nt in name_toks:
+                        if nt == qp or nt.startswith(qp) or qp.startswith(nt):
+                            hit_match = True
+                            break
+                    if hit_match:
+                        break
+                if hit_match:
+                    scores[i] += name_match_boost
         # rank
         ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True) if scores else []
         out: list[SymbolHit] = []
