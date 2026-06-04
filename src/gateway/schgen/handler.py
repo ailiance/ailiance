@@ -61,6 +61,16 @@ SCHGEN_LIB_PATH = Path(
 SCHGEN_TOP_K = int(os.environ.get("SCHGEN_TOP_K", "30"))
 SCHGEN_TIMEOUT_S = float(os.environ.get("SCHGEN_TIMEOUT_S", "600"))
 SCHGEN_LLM_MODEL = os.environ.get("SCHGEN_LLM_MODEL", "ailiance-schgen-kicad")
+# Sprint #64 (2026-06-04): on ``exec_bad_dsl`` (executor 4xx, AST/SyntaxError
+# rejection) the LLM is re-called once with a small temperature bump to
+# break out of the greedy trajectory that produced the bad syntax. Disable
+# by setting ``SCHGEN_DSL_RETRY_ENABLED=0``.
+SCHGEN_DSL_RETRY_ENABLED = os.environ.get(
+    "SCHGEN_DSL_RETRY_ENABLED", "1"
+) not in ("0", "false", "False", "")
+SCHGEN_DSL_RETRY_TEMPERATURE = float(
+    os.environ.get("SCHGEN_DSL_RETRY_TEMPERATURE", "0.2")
+)
 SCHGEN_TRACE_PATH = Path(
     os.environ.get(
         "SCHGEN_TRACE_PATH",
@@ -510,7 +520,13 @@ async def handle_schgen_orchestration(
     code_len = len(dsl)
 
     # --- Executor -------------------------------------------------------
+    # Sprint #64: on ``exec_bad_dsl`` (executor rejects DSL on AST/Syntax
+    # error) re-call the LLM once with ``temperature=0.2`` plus a hint
+    # carrying the previous syntax error, then re-run the executor. The
+    # original error is preserved if the retry also fails.
     t0 = time.perf_counter()
+    dsl_retried = False
+    retry_initial_error: str | None = None
     try:
         exec_resp = await _exec_call(http_client, dsl, schematic_name)
     except httpx.RequestError as exc:
@@ -519,6 +535,83 @@ async def handle_schgen_orchestration(
             f"Executor :9410 unreachable: {exc}",
             status_code=503,
         ) from exc
+    except SchGenError as exc:
+        if (
+            not SCHGEN_DSL_RETRY_ENABLED
+            or exc.code != "exec_bad_dsl"
+        ):
+            raise
+        retry_initial_error = exc.message
+        log.warning(
+            "schgen.dsl_retry",
+            req_id=req_id,
+            initial_code="exec_bad_dsl",
+            initial_status=422,
+            retry_temperature=SCHGEN_DSL_RETRY_TEMPERATURE,
+            dsl_len=code_len,
+        )
+        hint = (
+            "Your previous attempt produced DSL that failed the "
+            "executor's AST/syntax validation. The validator returned:\n"
+            f"{retry_initial_error[:400]}\n"
+            "Re-emit ONLY a valid python fenced block. Pay close "
+            "attention to balanced brackets, no bare-number literals "
+            "outside of function args, and complete string literals."
+        )
+        retry_messages = list(messages) + [
+            {"role": "assistant", "content": raw_content},
+            {"role": "user", "content": hint},
+        ]
+        try:
+            retry_llm_resp = await _llm_call(
+                http_client, retry_messages,
+                max_tokens=max_tokens,
+                temperature=SCHGEN_DSL_RETRY_TEMPERATURE,
+            )
+        except (httpx.RequestError, asyncio.TimeoutError) as inner:
+            log.warning(
+                "schgen.dsl_retry_llm_failed",
+                req_id=req_id,
+                error=str(inner),
+            )
+            raise exc from inner
+        retry_choice0 = retry_llm_resp.get("choices", [{}])[0] or {}
+        retry_message = retry_choice0.get("message", {}) or {}
+        retry_raw, _ = _pick_message_text(retry_message)
+        try:
+            retry_dsl = _extract_dsl(retry_raw)
+        except SchGenError as extract_err:
+            log.warning(
+                "schgen.dsl_retry_extract_failed",
+                req_id=req_id,
+                error=extract_err.code,
+            )
+            raise exc from extract_err
+        try:
+            exec_resp = await _exec_call(
+                http_client, retry_dsl, schematic_name
+            )
+        except SchGenError as inner_exc:
+            log.warning(
+                "schgen.dsl_retry_failed",
+                req_id=req_id,
+                final_code=inner_exc.code,
+                initial_code="exec_bad_dsl",
+            )
+            raise exc from inner_exc
+        log.info(
+            "schgen.dsl_retry_success",
+            req_id=req_id,
+            initial_code="exec_bad_dsl",
+            final_code="ok",
+            retry_temperature=SCHGEN_DSL_RETRY_TEMPERATURE,
+        )
+        dsl_retried = True
+        dsl = retry_dsl
+        code_len = len(dsl)
+        retry_usage = retry_llm_resp.get("usage", {}) or {}
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            usage[k] = (usage.get(k) or 0) + (retry_usage.get(k) or 0)
     exec_ms = round((time.perf_counter() - t0) * 1000, 1)
     kicad_sch_b64 = exec_resp.get("kicad_sch_b64", "")
     if kicad_sch_b64:
@@ -548,6 +641,7 @@ async def handle_schgen_orchestration(
         "code_len_chars": code_len,
         "kicad_sch_bytes": sch_bytes,
         "llm_usage": usage,
+        "dsl_retried": dsl_retried,
     }
     _emit_trace(trace)
     log.info("schgen.success", **trace)
@@ -591,6 +685,7 @@ async def handle_schgen_orchestration(
                 "schgen_exec_ms": exec_ms,
                 "schgen_total_ms": total_ms,
                 "req_id": req_id,
+                "dsl_retried": dsl_retried,
             },
         },
     }
